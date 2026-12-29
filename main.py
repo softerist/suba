@@ -548,8 +548,6 @@ def _pyav_piece(video_path, rate, start_s, length_s, out_path) -> None:
         zero = (box.start_time or 0) / 1e6
         if start_s > 0:
             box.seek(int((start_s + zero) / st.time_base), stream=st, backward=True)
-        else:
-            first = False  # from the very start nothing is dropped or padded
         # Big output frames: far fewer calls from Python than one per codec frame.
         rs = av.AudioResampler(
             format="s16", layout="mono", rate=rate, frame_size=max(rate, 4096)
@@ -767,6 +765,8 @@ def ffmpeg_pcm(video_path: str, rate: int, start_s: float = 0.0, duration_s=None
         "-i",
         video_path,
         "-vn",
+        "-af",
+        "aresample=async=1:first_pts=0",
         "-ac",
         "1",
         "-ar",
@@ -1486,6 +1486,8 @@ FRAME_RATE_SCALES = (
     ("23.976 → 25 fps", 23.976 / 25.0),
     ("25 → 24 fps", 25.0 / 24.0),
     ("24 → 25 fps", 24.0 / 25.0),
+    ("24 → 23.976 fps", 24.0 / 23.976),
+    ("23.976 → 24 fps", 23.976 / 24.0),
 )
 
 
@@ -1605,23 +1607,43 @@ def timing_alignment(
                         print(f"  the cut shows on {best[5]}")
                     break
     # Many cuts (ad breaks): no offset fits enough of the film to show up in
-    # the whole-track search, so align it a few minutes at a time.  Only
-    # where suba would otherwise refuse.
-    if cuts and len(parts) == 1 and (best[1] < TIMING_THRESHOLD or conflict):
+    # the whole-track search, so align it a few minutes at a time.  That also
+    # finds a cut whose offset is within PEAK_GUARD of the winner, and tells a
+    # cut from a small speed difference: whatever fits the film best wins.
+    weak = len(parts) == 1 and (best[1] < TIMING_THRESHOLD or conflict)
+    if cuts:
         for alt in sorted(tried, key=lambda r: (r[3] != 1.0, -r[1])):
             if alt[3] != 1.0 and alt[3] != best[3]:
                 continue
             many = find_cuts_by_slices(
                 alt[6], lo, scaled_cache[alt[3]], max_shift, min_ratio
             )
-            if many is not None:
-                best, scaled, parts, conflict = alt, scaled_cache[alt[3]], many, None
-                if verbose:
-                    print(
-                        f"  no one offset fits; aligned a few minutes at a time "
-                        f"on {best[5]}"
-                    )
-                break
+            if many is None:
+                continue
+            if not weak:
+                cut_fit = _total_fit(alt[6], lo, scaled_cache[alt[3]], many)
+                if cut_fit <= _total_fit(alt[6], lo, scaled, parts):
+                    continue
+                # A continuous drift can also look like several good offsets.
+                # Compare the new cut candidate with the existing no-cut
+                # refinement at the same scale, not just its constant offset.
+                if len(parts) == 1 and refine and alt[3] == best[3]:
+                    voice = film.voice_between(lo, hi)
+                    if voice is not None:
+                        smooth = _continuous_timing(
+                            voice, lo, entries, scaled, best[0], best[3]
+                        )
+                        if smooth is not None and cut_fit <= _total_fit(
+                            alt[6], lo, smooth, [(0, 0.0)]
+                        ):
+                            continue
+            best, scaled, parts, conflict = alt, scaled_cache[alt[3]], many, None
+            if verbose:
+                print(
+                    f"  no one offset fits; aligned a few minutes at a time "
+                    f"on {best[5]}"
+                )
+            break
     warp = None
     if best[1] >= TIMING_THRESHOLD or len(parts) > 1:  # no polish for a refusal
         voice = film.voice_between(lo, hi) if refine else None
@@ -2269,6 +2291,32 @@ def _line_fits(mask, t0: float, entries, diff: float):
         gaps = total(lo, e["start"]) + total(e["end"], hi)
         out[i] = total(e["start"], e["end"]) * (1 - cover) - gaps * cover
     return out
+
+
+def _total_fit(mask, t0: float, entries, parts) -> float:
+    """How well the parts fit the film, each cut paying its way."""
+    import numpy as np
+
+    mask = np.asarray(mask, dtype=np.float64)
+    ends = [i for i, _ in parts[1:]] + [len(entries)]
+    fits = np.concatenate(
+        [_line_fits(mask, t0, entries, d)[i:j] for (i, d), j in zip(parts, ends)]
+    )
+    penalty = CUT_GAIN * float(np.clip(fits, 0, None).sum()) / 4
+    return float(fits.sum()) - penalty * (len(parts) - 1)
+
+
+def _continuous_timing(voice, t0, entries, scaled, diff, scale):
+    """The existing no-cut refinement, on the film clock, if it found drift."""
+    snapped = snap_to_voice(voice, t0, scaled, diff)
+    if snapped is not None:
+        diff = snapped[0]
+    diff, scale, warp, note = follow_film(voice, t0, scaled, diff, scale)
+    if note is None:
+        return None
+    if warp is not None:
+        return apply_warp(entries, warp, scale)
+    return apply_parts(entries, [(0, diff)], scale)
 
 
 def _own_offset(
