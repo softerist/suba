@@ -1153,3 +1153,116 @@ def test_openblas_keeps_to_one_thread_unless_told_otherwise():
             cwd=Path(main.__file__).parent,
         )
         assert got.stdout.strip() == want, got.stderr
+
+
+@pytest.mark.parametrize("scale", [24 / 23.976, 23.976 / 24])
+def test_timing_recognises_near_equal_frame_rates(scale):
+    ref = _film_lines(n=1200, seed=4)
+    wrong = [
+        {**e, "start": e["start"] / scale + 5, "end": e["end"] / scale + 5} for e in ref
+    ]
+    found = main.timing_alignment(
+        "reference.srt", wrong, 300.0, verbose=False, film=main.SubtitleFilm(ref)
+    )
+    assert found is not None
+    _, _, _, actual, _, parts, conflict, _ = found
+    assert len(parts) == 1 and conflict is None
+    assert actual == pytest.approx(scale, abs=1e-6)
+    fixed = main.apply_parts(wrong, parts, actual)
+    assert len(fixed) == len(ref)
+    assert max(abs(a["start"] - b["start"]) for a, b in zip(fixed, ref)) < 0.1
+
+
+def test_timing_finds_a_small_cut_even_when_whole_track_fits():
+    ref = [{**e, "text": str(i)} for i, e in enumerate(_film_lines(n=1200, seed=4))]
+    first, second = int(len(ref) * 0.45), int(len(ref) * 0.6)
+    wrong = [
+        {**e, "start": e["start"] + shift, "end": e["end"] + shift}
+        for i, e in enumerate(ref)
+        for shift in [(5.0, -4.0, 5.0)[(i >= first) + (i >= second)]]
+    ]
+    found = main.timing_alignment(
+        "reference.srt", wrong, 300.0, verbose=False, film=main.SubtitleFilm(ref)
+    )
+    assert found is not None
+    _, _, _, scale, _, parts, conflict, _ = found
+    assert conflict is None
+    assert scale == pytest.approx(1.0)
+    assert [d for _, d in parts] == pytest.approx([5.0, -4.0, 5.0], abs=0.1)
+    fixed = main.apply_parts(wrong, parts, scale)
+    right = sum(abs(e["start"] - ref[int(e["text"])]["start"]) <= 0.5 for e in fixed)
+    assert right >= len(ref) * 0.95
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+@pytest.mark.parametrize("decoder", ["ffmpeg", "pyav"])
+def test_decoding_preserves_late_start_of_first_audio_piece(tmp_path, decoder):
+    if decoder == "pyav" and not main.HAVE_AV:
+        pytest.skip("needs PyAV")
+    rate = 8000
+    video = tmp_path / "late.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=32x32:r=5:d=45",
+            "-itsoffset",
+            "14.1",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:sample_rate={rate}:duration=30",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "flac",
+            str(video),
+        ],
+        check=True,
+    )
+    if decoder == "ffmpeg":
+        pcm = np.frombuffer(
+            subprocess.run(
+                main.ffmpeg_pcm(str(video), rate, 0.0, 25.0),
+                check=True,
+                capture_output=True,
+            ).stdout,
+            dtype=np.int16,
+        )
+    else:
+        wav = tmp_path / "late.wav"
+        main._pyav_piece(str(video), rate, 0.0, 25.0, str(wav))
+        pcm = main._read_pcm(str(wav))
+    # A late track has silence from the *video* start, not sound at zero.
+    assert len(pcm) >= rate * 20
+    assert not np.any(pcm[: rate * 14])
+    assert np.any(pcm[int(rate * 14.2) : rate * 15])
+
+
+def test_timing_keeps_a_smooth_wander_instead_of_inventing_cuts():
+    import math
+
+    ref = [{**e, "text": str(i)} for i, e in enumerate(_film_lines(n=1200, seed=9217))]
+    span = ref[-1]["end"]
+
+    def shifted(t):
+        return t + 5.0 + 0.9 * math.sin(2 * math.pi * t / span)
+
+    wrong = [{**e, "start": shifted(e["start"]), "end": shifted(e["end"])} for e in ref]
+    found = main.timing_alignment(
+        "reference.srt", wrong, 300.0, verbose=False, film=main.SubtitleFilm(ref)
+    )
+    assert found is not None
+    _, _, _, scale, _, parts, conflict, warp = found
+    assert len(parts) == 1 and conflict is None and warp is not None
+    fixed = main.apply_warp(wrong, warp, scale)
+    assert len(fixed) == len(ref)
+    assert max(abs(a["start"] - b["start"]) for a, b in zip(fixed, ref)) <= 0.5
