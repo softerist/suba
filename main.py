@@ -547,7 +547,12 @@ def _pyav_piece(video_path, rate, start_s, length_s, out_path) -> None:
         # begins 20 ms in still has its first sample at 0), so do the same.
         zero = (box.start_time or 0) / 1e6
         if start_s > 0:
-            box.seek(int((start_s + zero) / st.time_base), stream=st, backward=True)
+            try:
+                box.seek(int((start_s + zero) / st.time_base), stream=st, backward=True)
+            except av.error.FFmpegError:
+                # Before the first audio packet there may be no audio seek
+                # point. Seek on the container clock and let the PTS pad it.
+                box.seek(round((start_s + zero) * 1e6), backward=True)
         # Big output frames: far fewer calls from Python than one per codec frame.
         rs = av.AudioResampler(
             format="s16", layout="mono", rate=rate, frame_size=max(rate, 4096)
@@ -761,12 +766,12 @@ def ffmpeg_pcm(video_path: str, rate: int, start_s: float = 0.0, duration_s=None
         "-v",
         "error",
         *seek,
-        *limit,
         "-i",
         video_path,
         "-vn",
         "-af",
         "aresample=async=1:first_pts=0",
+        *limit,  # limit the output, including any leading silence
         "-ac",
         "1",
         "-ar",
@@ -1621,22 +1626,31 @@ def timing_alignment(
             if many is None:
                 continue
             if not weak:
-                cut_fit = _total_fit(alt[6], lo, scaled_cache[alt[3]], many)
-                if cut_fit <= _total_fit(alt[6], lo, scaled, parts):
+                # A weaker detector may propose a cut, but it must improve
+                # the fit on the detector that won the whole-track search.
+                cut_fit = _total_fit(best[6], lo, scaled_cache[alt[3]], many)
+                if cut_fit <= _total_fit(best[6], lo, scaled, parts):
                     continue
-                # A continuous drift can also look like several good offsets.
-                # Compare the new cut candidate with the existing no-cut
-                # refinement at the same scale, not just its constant offset.
-                if len(parts) == 1 and refine and alt[3] == best[3]:
-                    voice = film.voice_between(lo, hi)
-                    if voice is not None:
-                        smooth = _continuous_timing(
-                            voice, lo, entries, scaled, best[0], best[3]
-                        )
-                        if smooth is not None and cut_fit <= _total_fit(
-                            alt[6], lo, smooth, [(0, 0.0)]
-                        ):
-                            continue
+                # A speed change and a cut can compete at different scales.
+                # Compare on one mask, in film time. A reference track can
+                # disprove a cut, but we never copy its wander into the file.
+                if len(parts) == 1 and (refine or isinstance(film, SubtitleFilm)):
+                    smooth = _smooth_alternative(
+                        film.voice_between(lo, hi),
+                        lo,
+                        entries,
+                        scaled_cache,
+                        best,
+                        alt,
+                        cut_fit,
+                        min_ratio,
+                    )
+                    if smooth is not None:
+                        # Only choose the coarse result here. The refinement
+                        # below is still optional.
+                        best, scaled = smooth, scaled_cache[smooth[3]]
+                        parts = [(0, smooth[0])]
+                        continue
             best, scaled, parts, conflict = alt, scaled_cache[alt[3]], many, None
             if verbose:
                 print(
@@ -1744,7 +1758,7 @@ def wav_chunks(
 # What suba heard in a film, and the cache that keeps it
 # --------------------------------------------------------------------------- #
 
-CACHE_VERSION = 1  # bump when what is kept, or how it is measured, changes
+CACHE_VERSION = 2  # v1 measured late audio without its leading silence
 CACHE_MAX_BYTES = 512 << 20  # oldest entries go past this
 USE_CACHE = True  # --no-cache
 
@@ -2306,17 +2320,31 @@ def _total_fit(mask, t0: float, entries, parts) -> float:
     return float(fits.sum()) - penalty * (len(parts) - 1)
 
 
-def _continuous_timing(voice, t0, entries, scaled, diff, scale):
-    """The existing no-cut refinement, on the film clock, if it found drift."""
-    snapped = snap_to_voice(voice, t0, scaled, diff)
-    if snapped is not None:
-        diff = snapped[0]
-    diff, scale, warp, note = follow_film(voice, t0, scaled, diff, scale)
-    if note is None:
+def _smooth_alternative(
+    voice, t0, entries, scaled_cache, best, alt, cut_fit, min_ratio
+):
+    """Does a continuous correction explain the proposed cut on either clock?"""
+    if voice is None:
         return None
-    if warp is not None:
-        return apply_warp(entries, warp, scale)
-    return apply_parts(entries, [(0, diff)], scale)
+    candidates = [best]
+    if alt[3] != best[3] and alt[1] >= TIMING_THRESHOLD and alt[2] >= min_ratio:
+        candidates.append(alt)
+    for candidate in candidates:
+        diff, scale = candidate[0], candidate[3]
+        scaled = scaled_cache[scale]
+        snapped = snap_to_voice(voice, t0, scaled, diff)
+        if snapped is not None:
+            diff = snapped[0]
+        diff, scale, warp, note = follow_film(voice, t0, scaled, diff, scale)
+        if note is None:
+            continue
+        if warp is not None:
+            smooth = apply_warp(entries, warp, scale)
+        else:
+            smooth = apply_parts(entries, [(0, diff)], scale)
+        if _total_fit(best[6], t0, smooth, [(0, 0.0)]) >= cut_fit:
+            return candidate
+    return None
 
 
 def _own_offset(
