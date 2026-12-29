@@ -550,6 +550,16 @@ def test_cache_round_trip_gives_the_same_film(tmp_path, monkeypatch):
     assert main.FilmAudio.load("missing") is None
 
 
+def test_late_audio_does_not_reuse_the_old_clock(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    video = tmp_path / "movie.mkv"
+    video.write_bytes(b"same file before and after upgrading")
+    with monkeypatch.context() as old:
+        old.setattr(main, "CACHE_VERSION", 1)
+        _film().save(main.film_key(video))
+    assert main.FilmAudio.load(main.film_key(video)) is None
+
+
 def test_a_broken_cache_entry_is_a_miss(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     (tmp_path / "suba").mkdir()
@@ -1228,33 +1238,55 @@ def test_decoding_preserves_late_start_of_first_audio_piece(tmp_path, decoder):
         ],
         check=True,
     )
-    if decoder == "ffmpeg":
-        pcm = np.frombuffer(
-            subprocess.run(
-                main.ffmpeg_pcm(str(video), rate, 0.0, 25.0),
+
+    def decode(start, duration):
+        if decoder == "ffmpeg":
+            result = subprocess.run(
+                main.ffmpeg_pcm(str(video), rate, start, duration),
                 check=True,
                 capture_output=True,
-            ).stdout,
-            dtype=np.int16,
-        )
-    else:
+            )
+            return np.frombuffer(result.stdout, dtype=np.int16)
         wav = tmp_path / "late.wav"
-        main._pyav_piece(str(video), rate, 0.0, 25.0, str(wav))
-        pcm = main._read_pcm(str(wav))
-    # A late track has silence from the *video* start, not sound at zero.
-    assert len(pcm) >= rate * 20
-    assert not np.any(pcm[: rate * 14])
-    assert np.any(pcm[int(rate * 14.2) : rate * 15])
+        main._pyav_piece(str(video), rate, start, duration, str(wav))
+        return main._read_pcm(str(wav))
+
+    # The requested window includes its leading silence, even on a seek.
+    for start, duration in [(0, 25), (5, 5), (5, 25), (20, 10)]:
+        pcm = decode(start, duration)
+        assert len(pcm) == rate * duration
+        onset = max(0, 14.1 - start)
+        assert not np.any(pcm[: max(0, round((onset - 0.01) * rate))])
+        if onset < duration:
+            assert np.any(pcm[round(onset * rate) : round((onset + 0.1) * rate)])
 
 
-def test_timing_keeps_a_smooth_wander_instead_of_inventing_cuts():
+@pytest.mark.parametrize("drift", [-2.1, 2.1])
+def test_continuous_drift_can_beat_a_cut_at_another_scale(drift):
+    ref = _film_lines(n=720, seed=4)
+    factor = 1 + drift / ref[-1]["end"]
+    wrong = [
+        {**e, "start": e["start"] * factor + 5, "end": e["end"] * factor + 5}
+        for e in ref
+    ]
+    found = main.timing_alignment(
+        "reference.srt", wrong, 300.0, verbose=False, film=main.SubtitleFilm(ref)
+    )
+    _, _, _, scale, _, parts, conflict, warp = found
+    assert len(parts) == 1 and conflict is None and warp is None
+    fixed = main.apply_parts(wrong, parts, scale)
+    assert max(abs(a["start"] - b["start"]) for a, b in zip(fixed, ref)) < 0.1
+
+
+@pytest.mark.parametrize("n, seed, amplitude", [(1200, 9217, 0.9), (840, 4, 0.8)])
+def test_timing_keeps_a_smooth_wander_instead_of_inventing_cuts(n, seed, amplitude):
     import math
 
-    ref = [{**e, "text": str(i)} for i, e in enumerate(_film_lines(n=1200, seed=9217))]
+    ref = [{**e, "text": str(i)} for i, e in enumerate(_film_lines(n=n, seed=seed))]
     span = ref[-1]["end"]
 
     def shifted(t):
-        return t + 5.0 + 0.9 * math.sin(2 * math.pi * t / span)
+        return t + 5.0 + amplitude * math.sin(2 * math.pi * t / span)
 
     wrong = [{**e, "start": shifted(e["start"]), "end": shifted(e["end"])} for e in ref]
     found = main.timing_alignment(
@@ -1266,3 +1298,30 @@ def test_timing_keeps_a_smooth_wander_instead_of_inventing_cuts():
     fixed = main.apply_warp(wrong, warp, scale)
     assert len(fixed) == len(ref)
     assert max(abs(a["start"] - b["start"]) for a, b in zip(fixed, ref)) <= 0.5
+
+    # The reference-subtitle CLI disables refinement. A smooth movement
+    # still isn't evidence for a cut, and it must not be applied as a warp.
+    found = main.timing_alignment(
+        "reference.srt",
+        wrong,
+        300.0,
+        refine=False,
+        verbose=False,
+        film=main.SubtitleFilm(ref),
+    )
+    assert len(found[5]) == 1 and found[6] is None and found[7] is None
+
+
+def test_a_weaker_detector_cannot_split_a_perfect_match(monkeypatch):
+    ref = _film_lines(n=400, seed=4)
+    film = main.SubtitleFilm(ref)
+    misleading = [
+        {**e, "start": e["start"] + delay, "end": e["end"] + delay}
+        for i, e in enumerate(ref)
+        for delay in [0 if i < 200 else 5]
+    ]
+    other = main.SubtitleFilm(misleading)
+    masks = [("loudness", film.mask), ("modulation", other.mask)]
+    monkeypatch.setattr(film, "masks", lambda lo, hi: (0.0, masks))
+    found = main.timing_alignment("reference.srt", ref, 300.0, verbose=False, film=film)
+    assert found[5] == [(0, 0.0)]
