@@ -560,6 +560,24 @@ def test_late_audio_does_not_reuse_the_old_clock(tmp_path, monkeypatch):
     assert main.FilmAudio.load(main.film_key(video)) is None
 
 
+def test_audio_cache_separates_decoders_and_rejects_v2(tmp_path, monkeypatch):
+    video = tmp_path / "movie.mkv"
+    video.write_bytes(b"same file")
+    monkeypatch.setattr(main, "HAVE_AV", True)
+    monkeypatch.setattr(main, "USE_PYAV", True)
+    monkeypatch.setattr(main, "DECODE_JOBS", 4)
+    av_key = main.film_key(video)
+    with monkeypatch.context() as old:
+        old.setattr(main, "CACHE_VERSION", 2)
+        assert main.film_key(video) != av_key
+    monkeypatch.setattr(main, "USE_PYAV", False)
+    ff_key = main.film_key(video)
+    assert ff_key != av_key
+    monkeypatch.setattr(main, "USE_PYAV", True)
+    monkeypatch.setattr(main, "DECODE_JOBS", 1)
+    assert main.film_key(video) == ff_key
+
+
 def test_a_broken_cache_entry_is_a_miss(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     (tmp_path / "suba").mkdir()
@@ -1278,7 +1296,9 @@ def test_continuous_drift_can_beat_a_cut_at_another_scale(drift):
     assert max(abs(a["start"] - b["start"]) for a, b in zip(fixed, ref)) < 0.1
 
 
-@pytest.mark.parametrize("n, seed, amplitude", [(1200, 9217, 0.9), (840, 4, 0.8)])
+@pytest.mark.parametrize(
+    "n, seed, amplitude", [(1200, 9217, 0.9), (1200, 9217, 1.8), (840, 4, 0.8)]
+)
 def test_timing_keeps_a_smooth_wander_instead_of_inventing_cuts(n, seed, amplitude):
     import math
 
@@ -1325,3 +1345,90 @@ def test_a_weaker_detector_cannot_split_a_perfect_match(monkeypatch):
     monkeypatch.setattr(film, "masks", lambda lo, hi: (0.0, masks))
     found = main.timing_alignment("reference.srt", ref, 300.0, verbose=False, film=film)
     assert found[5] == [(0, 0.0)]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+@pytest.mark.parametrize("decoder", ["ffmpeg", "pyav"])
+def test_decode_gap_and_overlap_on_the_video_clock(tmp_path, decoder):
+    if decoder == "pyav" and not main.HAVE_AV:
+        pytest.skip("needs PyAV")
+    rate = 8000
+    src = np.random.default_rng(763).integers(1, 27000, 12 * rate, dtype=np.int16)
+    video = str(tmp_path / "jumps.mkv")
+    # Start a second late, skip two seconds at 5 s, then repeat a quarter
+    # second at 11 s. Half-second packets keep their PTS increasing.
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=32x32:r=2:d=20",
+            "-itsoffset",
+            "1",
+            "-f",
+            "s16le",
+            "-ar",
+            str(rate),
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "pcm_s16le",
+            "-af",
+            r"asetnsamples=n=4000:p=0,asetpts=PTS+if(gte(T\,5)\,2/TB\,0)-if(gte(T\,9)\,0.25/TB\,0)",
+            "-output_ts_offset",
+            "3.25",
+            video,
+        ],
+        input=src.tobytes(),
+        check=True,
+    )
+    silence = np.zeros(rate, np.int16)
+    expected = np.concatenate(
+        (
+            silence,
+            src[: 4 * rate],
+            silence,
+            silence,
+            src[4 * rate : 8 * rate],
+            src[8 * rate + rate // 4 :],
+        )
+    )
+    for start, length in [(0, None), (0, 6), (5.5, 4), (7.5, 6), (12, 2)]:
+        end = None if length is None else round((start + length) * rate)
+        want = expected[round(start * rate) : end]
+        if decoder == "pyav":
+            wav = str(tmp_path / "jumps.wav")
+            main._pyav_piece(video, rate, start, length, wav)
+            got = main._read_pcm(wav)
+        else:
+            cmd = main.ffmpeg_pcm(video, rate, start, length)
+            got = np.frombuffer(subprocess.check_output(cmd), np.int16)
+        assert np.array_equal(got, want), (start, length)
+
+
+@pytest.mark.parametrize("scale", [1.0, 25 / 23.976])
+def test_consistent_windows_skip_slice_search(monkeypatch, scale):
+    def unexpected(*args):
+        pytest.fail("every window agreed with the single shift")
+
+    monkeypatch.setattr(main, "find_cuts_by_slices", unexpected)
+    ref = _film_lines(n=400, seed=4)
+    wrong = [
+        {**e, "start": e["start"] / scale + 5, "end": e["end"] / scale + 5} for e in ref
+    ]
+    found = main.timing_alignment(
+        "reference.srt", wrong, 300.0, verbose=False, film=main.SubtitleFilm(ref)
+    )
+    assert found[3] == pytest.approx(scale)
+    assert len(found[5]) == 1 and found[6] is None
